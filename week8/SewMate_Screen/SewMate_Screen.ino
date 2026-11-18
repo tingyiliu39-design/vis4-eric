@@ -1,0 +1,286 @@
+/*
+  ============================================================
+  SewMate Screen — ESP32-S3-Touch-LCD-3.49 (Waveshare, V2)
+  Week 8 · Eric
+  ============================================================
+
+  The black frame of the SewMate design on the ESP32 touchscreen:
+  stitch preview, status badge (stitch name / blinking warnings) and battery.
+  It runs the same machine rules as the React interface (machine.c is a port
+  of week7/Project/src/machine.js).
+
+  HARDWARE (see week8/SewMate_Hardware_Wiring.png)
+    START button   one leg -> IO3, diagonal leg -> GND
+                   short press = start / pause, hold 1 s = power on / off
+    Pattern dial   TSR-06: C (L2 or L5) -> GND, code 1 (L6) -> IO2, code 2 (L1) -> IO5
+                   position 0 = straight, 1 = zigzag, 2 = button (3 = button too)
+    Speed slider   slide potentiometer: ends -> 3V3 and GND, wiper -> IO1
+                   bottom 3 % = stop (hollow circle), then 0..100 %
+    The BOOT button on the board still works as a second START button.
+
+  TOUCH
+    Pinch on the stitch preview (top of the screen) = stitch size.
+    One finger also works: drag away from the badge = bigger, towards it = smaller.
+
+  BOTH DIRECTIONS (WiFi, see sewmate_link.h)
+    The device connects to the WebSocket server on the laptop (week7/WSServer)
+    and the React interface (week8/Project) connects to the same server:
+    - inputs on the device (START, dial, slider, pinch) change the React screen
+    - controls on the React screen change the device
+    Fill in arduino_secrets.h first: WiFi name, password, and the IP that
+    `node server.js` prints. Without WiFi, the device still works on its own.
+
+  SERIAL MONITOR (115200 baud, "Both NL & CR") for testing:
+    p  power   s  start/pause   1 2 3  pattern   v40  speed 40 %   z1.4  size   ?  state
+    Every change of state is printed.
+
+  Arduino IDE: board "ESP32S3 Dev Module", esp32 core 3.3.0, Tools settings as
+  in the Waveshare guide (USB CDC On Boot Enabled, Flash 16MB, QIO 80MHz,
+  Partition "16M Flash (3MB APP/9.9MB FATFS)", PSRAM "OPI PSRAM").
+  Libraries: lvgl 9.3.0 (+ lv_conf.h) from the Waveshare example package.
+*/
+
+#include "user_config.h"
+#include "lvgl_port.h"
+#include "esp_err.h"
+#include "i2c_bsp.h"
+#include "src/lcd_bl_bsp/lcd_bl_pwm_bsp.h"
+#include "sewing_ui.h"
+#include "sewmate_link.h"
+
+// ---------- pins ----------
+const int START_BUTTON_PIN = 3;    // START: LOW when pressed
+const int BOOT_BUTTON_PIN  = 0;    // BOOT button on the board: a second START
+const int DIAL_CODE1_PIN   = 2;    // TSR-06 code 1 (leg L6)
+const int DIAL_CODE2_PIN   = 5;    // TSR-06 code 2 (leg L1)
+const int SPEED_POT_PIN    = 1;    // slide potentiometer wiper (ADC)
+
+// ---------- speed slider settings ----------
+const bool  SPEED_REVERSED = false;  // true if pushing the slider up makes it slower
+const float SPEED_ZERO_ZONE = 0.03f; // the bottom 3 % of travel = stop
+const float SPEED_FULL_ZONE = 0.97f; // the top 3 % = full speed
+
+// ============================================================
+// START button (and BOOT): short press = start / pause, hold 1 s = power
+// ============================================================
+bool startDown = false;
+bool startLongDone = false;
+unsigned long startPressedAt = 0;
+
+void handleStartButton() {
+  bool down = digitalRead(START_BUTTON_PIN) == LOW || digitalRead(BOOT_BUTTON_PIN) == LOW;
+  unsigned long now = millis();
+
+  if (down && !startDown) {                      // pressed
+    startDown = true;
+    startLongDone = false;
+    startPressedAt = now;
+  }
+  if (down && !startLongDone && now - startPressedAt >= HOLD_TIME_MS) {
+    startLongDone = true;                        // held 1 s: power, once
+    sewing_power();
+  }
+  if (!down && startDown) {                      // released
+    startDown = false;
+    if (!startLongDone && now - startPressedAt > 30) {   // ignore bounces under 30 ms
+      sewing_start_pause();                      // short press: start / pause
+    }
+  }
+}
+
+// ============================================================
+// Pattern dial (TSR-06): C + code 1 + code 2
+// ============================================================
+pattern_t dialPattern = PATTERN_STRAIGHT;   // what the dial points at
+int dialRaw = -1;                           // last raw reading
+unsigned long dialChangedAt = 0;
+int dialStable = -1;                        // last settled reading
+volatile bool dialPending = false;          // turned while sewing: apply after the pause
+
+pattern_t readDialPattern(int *rawOut) {
+  // a code pin reads LOW when it is connected to C (GND)
+  int raw = (digitalRead(DIAL_CODE1_PIN) == LOW ? 1 : 0)
+          + (digitalRead(DIAL_CODE2_PIN) == LOW ? 2 : 0);
+  if (rawOut) *rawOut = raw;
+  if (raw == 0) return PATTERN_STRAIGHT;     // position 0
+  if (raw == 1) return PATTERN_ZIGZAG;       // position 1
+  return PATTERN_BUTTON;                     // position 2 (and 3)
+}
+
+void handleDial() {
+  int raw;
+  pattern_t p = readDialPattern(&raw);
+  unsigned long now = millis();
+
+  // while the dial turns, the code passes through other positions:
+  // wait until the reading has been the same for 40 ms
+  if (raw != dialRaw) {
+    dialRaw = raw;
+    dialChangedAt = now;
+    return;
+  }
+  if (raw == dialStable || now - dialChangedAt < 40) return;
+
+  dialStable = raw;
+  dialPattern = p;
+  sewing_set_pattern(p);   // refused while sewing: the badge shakes "no"
+
+  machine_t m;
+  sewing_get_state(&m);
+  dialPending = (m.pattern != p);   // refused: try again once sewing pauses
+}
+
+// The dial was turned while sewing, so the machine kept the old pattern.
+// As soon as the machine is no longer sewing, it takes the dial's pattern.
+void applyPendingDial(const machine_t &m) {
+  if (dialPending && m.mode != RUN_RUNNING) {
+    dialPending = false;
+    sewing_set_pattern(dialPattern);
+  }
+}
+
+// The React screen chose a pattern: that is now the latest choice,
+// so a waiting dial change is dropped (last change wins).
+void network_on_remote_pattern() {
+  dialPending = false;
+}
+
+// ============================================================
+// Speed slider (slide potentiometer)
+// ============================================================
+float speedSmooth = -1;     // smoothed reading 0..1
+int speedSent = -1;         // last speed sent, in whole percent
+
+void handleSpeed() {
+  float reading = analogRead(SPEED_POT_PIN) / 4095.0f;   // 12-bit ADC, 0..3.3 V
+  if (SPEED_REVERSED) reading = 1.0f - reading;
+
+  // smooth out ADC noise
+  speedSmooth = (speedSmooth < 0) ? reading : speedSmooth + 0.2f * (reading - speedSmooth);
+
+  // bottom of the travel = stop, top = full speed, stepless in between
+  float speed;
+  if (speedSmooth <= SPEED_ZERO_ZONE) speed = 0.0f;
+  else if (speedSmooth >= SPEED_FULL_ZONE) speed = 1.0f;
+  else speed = (speedSmooth - SPEED_ZERO_ZONE) / (SPEED_FULL_ZONE - SPEED_ZERO_ZONE);
+
+  int percent = (int)(speed * 100.0f + 0.5f);
+  // send only real changes: 2 % or more, or reaching exactly 0 / 100
+  bool edge = (percent == 0 || percent == 100) && percent != speedSent;
+  if (speedSent < 0 || abs(percent - speedSent) >= 2 || edge) {
+    speedSent = percent;
+    sewing_set_speed(percent / 100.0f);
+  }
+}
+
+// ============================================================
+// Serial Monitor commands (for testing)
+// ============================================================
+String line = "";
+
+void runCommand(String cmd) {
+  cmd.trim();
+  if (cmd.length() == 0) return;
+  char c = cmd.charAt(0);
+
+  if (c == 'p') sewing_power();
+  else if (c == 's') sewing_start_pause();
+  else if (c == '1') sewing_set_pattern(PATTERN_STRAIGHT);
+  else if (c == '2') sewing_set_pattern(PATTERN_ZIGZAG);
+  else if (c == '3') sewing_set_pattern(PATTERN_BUTTON);
+  else if (c == 'v') sewing_set_speed(cmd.substring(1).toFloat() / 100.0f);
+  else if (c == 'z') sewing_set_size(cmd.substring(1).toFloat());
+  else if (c == '?') printState();
+  else Serial.println("Commands: p  s  1 2 3  v0..v100  z0.6..z1.8  ?");
+}
+
+void handleSerial() {
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == '\n' || ch == '\r') {
+      runCommand(line);
+      line = "";
+    } else {
+      line += ch;
+    }
+  }
+}
+
+// ============================================================
+// Print the state whenever it changes
+// ============================================================
+const char *modeName(run_mode_t mode) {
+  return mode == RUN_RUNNING ? "running" : (mode == RUN_PAUSED ? "paused" : "idle");
+}
+
+const char *warningName(warning_t w) {
+  return w == WARNING_SELECT_SPEED ? "selectSpeed" : (w == WARNING_BATTERY_EMPTY ? "batteryEmpty" : "none");
+}
+
+void printState() {
+  machine_t m;
+  sewing_get_state(&m);
+  Serial.printf("power:%s  mode:%s  pattern:%s  speed:%d%%  size:%.2f  battery:%d%%  warning:%s  (dial:%s, screen link:%s)\n",
+                m.is_on ? "on" : "off", modeName(m.mode), machine_pattern_name(m.pattern),
+                (int)(m.speed * 100 + 0.5f), m.stitch_size, m.battery, warningName(m.warning),
+                machine_pattern_name(dialPattern), network_connected() ? "yes" : "no");
+}
+
+machine_t lastPrinted;
+bool printedOnce = false;
+
+void printChanges(const machine_t &m) {
+  bool changed = !printedOnce || m.is_on != lastPrinted.is_on || m.mode != lastPrinted.mode ||
+                 m.pattern != lastPrinted.pattern || m.warning != lastPrinted.warning ||
+                 m.battery != lastPrinted.battery || fabsf(m.speed - lastPrinted.speed) > 0.01f ||
+                 fabsf(m.stitch_size - lastPrinted.stitch_size) > 0.05f;
+  if (changed) {
+    lastPrinted = m;
+    printedOnce = true;
+    printState();
+  }
+}
+
+// ============================================================
+void setup() {
+  i2c_master_Init();
+  Serial.begin(115200);
+
+  pinMode(START_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(DIAL_CODE1_PIN, INPUT_PULLUP);
+  pinMode(DIAL_CODE2_PIN, INPUT_PULLUP);
+  analogReadResolution(12);                           // 0..4095 over 0..3.3 V
+
+  lvgl_port_init();                                   // display, touch, and the SewMate screen
+  lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);              // backlight full
+
+  // start with the dial and slider where they are (allowed while the machine is off)
+  dialPattern = readDialPattern(&dialStable);
+  dialRaw = dialStable;
+  sewing_set_pattern(dialPattern);
+  handleSpeed();
+
+  network_start();                                    // WiFi + WebSocket, in the background
+
+  Serial.println("SewMate screen ready. Hold START 1 s to turn on.");
+  Serial.println("Commands: p  s  1 2 3  v0..v100  z0.6..z1.8  ?");
+}
+
+unsigned long lastSlowCheck = 0;
+
+void loop() {
+  handleStartButton();
+  handleDial();
+  handleSerial();
+
+  if (millis() - lastSlowCheck > 20) {     // 50 times a second
+    lastSlowCheck = millis();
+    handleSpeed();
+    machine_t m;
+    sewing_get_state(&m);
+    applyPendingDial(m);
+    printChanges(m);
+  }
+  delay(2);
+}
