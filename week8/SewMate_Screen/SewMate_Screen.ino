@@ -12,11 +12,21 @@
   HARDWARE (see week8/SewMate_Hardware_Wiring.png)
     START button   one leg -> IO3, diagonal leg -> GND
                    short press = start / pause, hold 1 s = power on / off
-    Pattern dial   TSR-06: C (L2 or L5) -> GND, code 1 (L6) -> IO2, code 2 (L1) -> IO5
-                   position 0 = straight, 1 = zigzag, 2 = button (3 = button too)
+    Pattern dial   SRRM 9-position rotary switch, one leg per position:
+                   C (leg L8) -> GND
+                   position 9 (leg L7) -> IO5   = button
+                   position 1 (leg L6) -> IO2   = zigzag (hemming)   <- centre
+                   position 2 (leg L1) -> IO38  = straight
+                   the other positions are not wired: the pattern stays as it was
     Speed slider   slide potentiometer: ends -> 3V3 and GND, wiper -> IO1
-                   bottom 3 % = stop (hollow circle), then 0..100 %
+                   bottom 3 % = slowest speed (never stopped), up to full speed at the top
+    Vibration      motor module (IN / VCC / GND): IN -> IO44, VCC -> 5V, GND -> GND
+                   buzzes at full power the whole time the machine is sewing
+                   (replaces the old screen shake). IO44 = U0RXD, free because Serial runs over USB.
     The BOOT button on the board still works as a second START button.
+    PWR button     (on the board) battery only: hold PWR ~1 s to power the board on,
+                   hold it 2 s again to power off. Powering on keeps the machine
+                   itself off: then hold START 1 s as usual.
 
   TOUCH
     Pinch on the stitch preview (top of the screen) = stitch size.
@@ -47,17 +57,22 @@
 #include "src/lcd_bl_bsp/lcd_bl_pwm_bsp.h"
 #include "sewing_ui.h"
 #include "sewmate_link.h"
+#include "driver/ledc.h"
 
 // ---------- pins ----------
 const int START_BUTTON_PIN = 3;    // START: LOW when pressed
 const int BOOT_BUTTON_PIN  = 0;    // BOOT button on the board: a second START
-const int DIAL_CODE1_PIN   = 2;    // TSR-06 code 1 (leg L6)
-const int DIAL_CODE2_PIN   = 5;    // TSR-06 code 2 (leg L1)
+const int DIAL_BUTTON_PIN   = 5;   // position 9, leg L7
+const int DIAL_ZIGZAG_PIN   = 2;   // position 1, leg L6 (centre)
+const int DIAL_STRAIGHT_PIN = 38;  // position 2, leg L1 (SD card CS: leave the SD slot empty)
 const int SPEED_POT_PIN    = 1;    // slide potentiometer wiper (ADC)
+const int PWR_BUTTON_PIN   = 16;   // board PWR button (SYS_OUT): LOW when pressed
+const int VIBRATION_PIN    = 44;   // vibration motor module IN (U0RXD: free, Serial uses USB CDC)
+                                   // not 19/20 (USB), 42 (backlight), 43 (TX: boot log would buzz the motor)
 
 // ---------- speed slider settings ----------
 const bool  SPEED_REVERSED = false;  // true if pushing the slider up makes it slower
-const float SPEED_ZERO_ZONE = 0.03f; // the bottom 3 % of travel = stop
+const float SPEED_ZERO_ZONE = 0.03f; // the bottom 3 % of travel = slowest (never stopped)
 const float SPEED_FULL_ZONE = 0.97f; // the top 3 % = full speed
 
 // ============================================================
@@ -89,7 +104,35 @@ void handleStartButton() {
 }
 
 // ============================================================
-// Pattern dial (TSR-06): C + code 1 + code 2
+// PWR button (battery power): hold 2 s = power the board off
+// ============================================================
+const unsigned long PWR_OFF_HOLD_MS = 2000;
+bool pwrArmed = false;          // only after PWR was released once (it is still held at power-on)
+unsigned long pwrPressedAt = 0;
+bool pwrDown = false;
+
+void handlePowerButton() {
+  bool down = digitalRead(PWR_BUTTON_PIN) == LOW;
+  unsigned long now = millis();
+  if (!down) {
+    pwrArmed = true;
+    pwrDown = false;
+    return;
+  }
+  if (!pwrArmed) return;
+  if (!pwrDown) {
+    pwrDown = true;
+    pwrPressedAt = now;
+  } else if (now - pwrPressedAt >= PWR_OFF_HOLD_MS) {
+    Serial.println("PWR held: powering off (battery). On USB the board stays on.");
+    Serial.flush();
+    board_power_hold(false);     // cuts the battery; on USB nothing happens
+    pwrArmed = false;            // on USB: wait for a release before trying again
+  }
+}
+
+// ============================================================
+// Pattern dial: SRRM 9-position rotary switch, positions 9 / 1 / 2
 // ============================================================
 pattern_t dialPattern = PATTERN_STRAIGHT;   // what the dial points at
 int dialRaw = -1;                           // last raw reading
@@ -97,14 +140,20 @@ unsigned long dialChangedAt = 0;
 int dialStable = -1;                        // last settled reading
 volatile bool dialPending = false;          // turned while sewing: apply after the pause
 
+// Raw reading: 1 = straight, 2 = zigzag, 3 = button,
+// 0 = none (between two clicks, or a position that is not wired),
+// -1 = more than one (wiring problem)
 pattern_t readDialPattern(int *rawOut) {
-  // a code pin reads LOW when it is connected to C (GND)
-  int raw = (digitalRead(DIAL_CODE1_PIN) == LOW ? 1 : 0)
-          + (digitalRead(DIAL_CODE2_PIN) == LOW ? 2 : 0);
+  // a position pin reads LOW when it is connected to C (GND)
+  bool straight = digitalRead(DIAL_STRAIGHT_PIN) == LOW;   // position 2
+  bool zigzag   = digitalRead(DIAL_ZIGZAG_PIN) == LOW;     // position 1
+  bool button   = digitalRead(DIAL_BUTTON_PIN) == LOW;     // position 9
+  int count = (straight ? 1 : 0) + (zigzag ? 1 : 0) + (button ? 1 : 0);
+  int raw = count > 1 ? -1 : (straight ? 1 : (zigzag ? 2 : (button ? 3 : 0)));
   if (rawOut) *rawOut = raw;
-  if (raw == 0) return PATTERN_STRAIGHT;     // position 0
-  if (raw == 1) return PATTERN_ZIGZAG;       // position 1
-  return PATTERN_BUTTON;                     // position 2 (and 3)
+  if (raw == 2) return PATTERN_ZIGZAG;
+  if (raw == 3) return PATTERN_BUTTON;
+  return PATTERN_STRAIGHT;
 }
 
 void handleDial() {
@@ -122,8 +171,9 @@ void handleDial() {
   if (raw == dialStable || now - dialChangedAt < 40) return;
 
   dialStable = raw;
+  if (raw <= 0) return;    // not on 9 / 1 / 2: keep the current pattern
   dialPattern = p;
-  sewing_set_pattern(p);   // refused while sewing: the badge shakes "no"
+  sewing_set_pattern(p);   // refused while sewing: applied after the pause
 
   machine_t m;
   sewing_get_state(&m);
@@ -158,7 +208,8 @@ void handleSpeed() {
   // smooth out ADC noise
   speedSmooth = (speedSmooth < 0) ? reading : speedSmooth + 0.2f * (reading - speedSmooth);
 
-  // bottom of the travel = stop, top = full speed, stepless in between
+  // bottom of the travel = slowest, top = full speed, stepless in between
+  // (0 here becomes MIN_SPEED in machine.c: the machine always has a speed)
   float speed;
   if (speedSmooth <= SPEED_ZERO_ZONE) speed = 0.0f;
   else if (speedSmooth >= SPEED_FULL_ZONE) speed = 1.0f;
@@ -171,6 +222,50 @@ void handleSpeed() {
     speedSent = percent;
     sewing_set_speed(percent / 100.0f);
   }
+}
+
+// ============================================================
+// Vibration motor: buzzes while sewing (replaces the screen shake)
+// ============================================================
+// Own LEDC timer + channel, same clock as the backlight PWM
+// (backlight = LEDC_TIMER_3 / LEDC_CHANNEL_1 in lcd_bl_pwm_bsp.c)
+const ledc_timer_t   VIB_TIMER   = LEDC_TIMER_2;
+const ledc_channel_t VIB_CHANNEL = LEDC_CHANNEL_2;
+const int VIB_DUTY = 255;                // strength while sewing (0..255): 255 = full power
+
+int vibDuty = -1;                        // duty last written
+
+void setVibration(int duty) {
+  if (duty == vibDuty) return;
+  vibDuty = duty;
+  ledc_set_duty(LEDC_LOW_SPEED_MODE, VIB_CHANNEL, duty);
+  ledc_update_duty(LEDC_LOW_SPEED_MODE, VIB_CHANNEL);
+}
+
+void vibrationInit() {
+  ledc_timer_config_t timer = {};
+  timer.speed_mode      = LEDC_LOW_SPEED_MODE;
+  timer.duty_resolution = LEDC_TIMER_8_BIT;    // 0..255
+  timer.timer_num       = VIB_TIMER;
+  timer.freq_hz         = 20000;               // 20 kHz: no whine from the motor
+  timer.clk_cfg         = LEDC_USE_RC_FAST_CLK; // must match the backlight timer
+  ESP_ERROR_CHECK_WITHOUT_ABORT(ledc_timer_config(&timer));
+
+  ledc_channel_config_t ch = {};
+  ch.gpio_num   = VIBRATION_PIN;
+  ch.speed_mode = LEDC_LOW_SPEED_MODE;
+  ch.channel    = VIB_CHANNEL;
+  ch.intr_type  = LEDC_INTR_DISABLE;
+  ch.timer_sel  = VIB_TIMER;
+  ch.duty       = 0;                           // off at boot
+  ch.hpoint     = 0;
+  ESP_ERROR_CHECK_WITHOUT_ABORT(ledc_channel_config(&ch));
+  vibDuty = 0;
+}
+
+void handleVibration(const machine_t &m) {
+  // on, running and speed > 0 (when the screen used to shake): full power, otherwise off
+  setVibration(machine_is_sewing(&m) ? VIB_DUTY : 0);
 }
 
 // ============================================================
@@ -243,13 +338,17 @@ void printChanges(const machine_t &m) {
 
 // ============================================================
 void setup() {
+  vibrationInit();                                    // vibration motor off as early as possible
   i2c_master_Init();
+  board_power_hold(true);                             // battery: keep the power on after PWR is released
+  pinMode(PWR_BUTTON_PIN, INPUT_PULLUP);
   Serial.begin(115200);
 
   pinMode(START_BUTTON_PIN, INPUT_PULLUP);
   pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
-  pinMode(DIAL_CODE1_PIN, INPUT_PULLUP);
-  pinMode(DIAL_CODE2_PIN, INPUT_PULLUP);
+  pinMode(DIAL_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(DIAL_ZIGZAG_PIN, INPUT_PULLUP);
+  pinMode(DIAL_STRAIGHT_PIN, INPUT_PULLUP);
   analogReadResolution(12);                           // 0..4095 over 0..3.3 V
 
   lvgl_port_init();                                   // display, touch, and the SewMate screen
@@ -258,7 +357,7 @@ void setup() {
   // start with the dial and slider where they are (allowed while the machine is off)
   dialPattern = readDialPattern(&dialStable);
   dialRaw = dialStable;
-  sewing_set_pattern(dialPattern);
+  if (dialStable > 0) sewing_set_pattern(dialPattern);   // only if it sits on 9 / 1 / 2
   handleSpeed();
 
   network_start();                                    // WiFi + WebSocket, in the background
@@ -271,6 +370,7 @@ unsigned long lastSlowCheck = 0;
 
 void loop() {
   handleStartButton();
+  handlePowerButton();
   handleDial();
   handleSerial();
 
@@ -280,6 +380,7 @@ void loop() {
     machine_t m;
     sewing_get_state(&m);
     applyPendingDial(m);
+    handleVibration(m);
     printChanges(m);
   }
   delay(2);

@@ -215,6 +215,20 @@ static void example_lcd_pwm_off_early(void)
   ESP_ERROR_CHECK(gpio_set_level(EXAMPLE_PIN_NUM_BK_LIGHT, 0));
 }
 
+// Battery power latch: SYS_EN (EXIO6) high keeps the battery connected after PWR is released.
+// Shares the one io_expander handle with the LCD code: creating a second handle
+// would reset the TCA9554 (all pins input) and drop SYS_EN, cutting the power.
+void board_power_hold(bool on)
+{
+  if (io_expander == NULL) {
+    i2c_master_bus_handle_t tca9554_i2c_bus = NULL;
+    ESP_ERROR_CHECK(i2c_master_get_bus_handle(0, &tca9554_i2c_bus));
+    ESP_ERROR_CHECK(esp_io_expander_new_i2c_tca9554(tca9554_i2c_bus, ESP_IO_EXPANDER_I2C_TCA9554_ADDRESS_000, &io_expander));
+  }
+  ESP_ERROR_CHECK(esp_io_expander_set_dir(io_expander, EXAMPLE_EXIO_PIN_SYS_EN, IO_EXPANDER_OUTPUT));
+  ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander, EXAMPLE_EXIO_PIN_SYS_EN, on ? 1 : 0));
+}
+
 static void example_lcd_exio_init(void)
 {
   if (io_expander == NULL) {

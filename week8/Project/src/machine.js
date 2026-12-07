@@ -5,8 +5,8 @@
 // swapped for real messages from the hardware.
 // ------------------------------------------------------------
 
-export const BATTERY_FULL = 5;          // the level a fresh start begins with (as in the design)
-export const SECONDS_PER_PERCENT = 10;  // 1% battery for every 10 s of sewing
+export const BATTERY_FULL = 99;         // every power-on starts the battery at 99%
+export const SECONDS_PER_PERCENT = 3;   // 1% battery for every 3 s of sewing
 
 export const SLOWEST = 1.5;   // stitches per second just above zero
 export const FASTEST = 12;    // stitches per second at full speed
@@ -128,7 +128,7 @@ export function fakeDevice(machine, command) {
       m.stitchesSewn += stitchesPerSecond * command.seconds;
 
       if (sewing) {
-        // battery: 1% less for every 10 seconds of sewing
+        // battery: 1% less for every 3 seconds of sewing
         m.sewingSeconds += command.seconds;
         if (m.sewingSeconds >= SECONDS_PER_PERCENT) {
           m.sewingSeconds -= SECONDS_PER_PERCENT;

@@ -8,9 +8,8 @@ const SCALE = 64 / 97.85;
 const PLACE = `translate(87.5 346) rotate(90) scale(${SCALE}) translate(-89.84 -318.45)`;
 
 function BatteryReadout({ battery }) {
-  // The icon is drawn 4x exaggerated (20% = full bar) so each 1% step is visible
-  // at these low levels; 0% shows an empty battery.
-  const levelWidth = 7.9 * Math.min(1, battery / 20);
+  // The icon's bar follows the level: 100% = full bar, 0% = empty battery.
+  const levelWidth = 7.9 * Math.min(1, Math.max(0, battery) / 100);
 
   return (
     <svg className="display battery-readout" viewBox="0 0 175 515.5" aria-label={'Battery ' + battery + '%'}>

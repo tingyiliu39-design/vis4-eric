@@ -15,10 +15,11 @@
 extern "C" {
 #endif
 
-#define BATTERY_FULL        5      // the level a fresh start begins with (as in the design)
-#define SECONDS_PER_PERCENT 10.0f  // 1% battery for every 10 s of sewing
+#define BATTERY_FULL        99     // every power-on starts at 99%
+#define SECONDS_PER_PERCENT 3.0f   // 1% battery for every 3 s of sewing
 #define SLOWEST             1.5f   // stitches per second just above zero
 #define FASTEST             12.0f  // stitches per second at full speed
+#define MIN_SPEED           0.01f  // slowest setting: the speed never reaches 0 (slider bottom = slow)
 #define MIN_SIZE            0.6f   // stitch size limits
 #define MAX_SIZE            1.8f
 #define HOLD_TIME_MS        1000   // START held this long = power on/off (shorter = start/pause)
@@ -33,7 +34,7 @@ typedef struct {
   float      stitch_size;     // 1 = size in the design; pinch changes it
   run_mode_t mode;            // idle (not started yet) / running / paused
   warning_t  warning;
-  float      speed;           // 0 = stopped ... 1 = fastest, stepless
+  float      speed;           // MIN_SPEED = slowest ... 1 = fastest, stepless (never 0)
   float      stitches_sewn;   // counted up while sewing or previewing a speed
   int        battery;         // percent
   float      sewing_seconds;  // sewing time since the last 1% drop
@@ -57,7 +58,7 @@ typedef struct {
 void        machine_init(machine_t *m);
 void        machine_apply(machine_t *m, machine_command_t cmd);
 void        machine_tick(machine_t *m, float seconds);
-bool        machine_is_sewing(const machine_t *m);      // really sewing: shakes, uses battery
+bool        machine_is_sewing(const machine_t *m);      // really sewing: vibrates, uses battery
 bool        machine_is_previewing(const machine_t *m);  // on, not started, speed > 0
 const char *machine_status_text(const machine_t *m);    // STITCHING / HEMMING / BUTTON
 const char *machine_pattern_name(pattern_t p);          // straight / zigzag / button

@@ -12,7 +12,7 @@ void machine_init(machine_t *m) {
   m->stitch_size = 1.0f;
   m->mode = RUN_IDLE;
   m->warning = WARNING_NONE;
-  m->speed = 0.0f;
+  m->speed = MIN_SPEED;          // starts slow, never "no speed"
   m->stitches_sewn = 0.0f;
   m->battery = BATTERY_FULL;
   m->sewing_seconds = 0.0f;
@@ -64,9 +64,8 @@ void machine_apply(machine_t *m, machine_command_t cmd) {
         m->mode = RUN_PAUSED;
       } else if (m->battery <= 0) {
         m->warning = WARNING_BATTERY_EMPTY;       // can't start: battery flat
-      } else if (m->speed == 0.0f) {
-        m->warning = WARNING_SELECT_SPEED;        // can't start: no speed set
       } else {
+        // (no "select a speed" warning any more: the speed is never 0)
         m->mode = RUN_RUNNING;                    // start / resume sewing
         m->warning = WARNING_NONE;
       }
@@ -79,13 +78,10 @@ void machine_apply(machine_t *m, machine_command_t cmd) {
 
     case CMD_SET_SPEED:
       // the speed can be set before or after turning the machine on
-      m->speed = clampf(cmd.value, 0.0f, 1.0f);
-      if (m->speed > 0.0f && m->warning == WARNING_SELECT_SPEED) {
-        m->warning = WARNING_NONE;                // speed chosen: warning goes away
-      }
-      if (m->speed == 0.0f && m->mode == RUN_RUNNING) {
-        m->mode = RUN_PAUSED;                     // back on the hollow circle = stop
-      } else if (m->mode == RUN_PAUSED) {
+      // slider bottom (or 0 from the React screen) = slowest, not stopped
+      m->speed = clampf(cmd.value, MIN_SPEED, 1.0f);
+      if (m->warning == WARNING_SELECT_SPEED) m->warning = WARNING_NONE;
+      if (m->mode == RUN_PAUSED) {
         m->mode = RUN_IDLE;                       // changing speed after a pause = preview
       }
       break;
@@ -111,7 +107,7 @@ void machine_tick(machine_t *m, float seconds) {
   m->stitches_sewn += stitches_per_second * seconds;
 
   if (sewing) {
-    // battery: 1% less for every 10 seconds of sewing
+    // battery: 1% less for every SECONDS_PER_PERCENT (3 s) of sewing
     m->sewing_seconds += seconds;
     if (m->sewing_seconds >= SECONDS_PER_PERCENT) {
       m->sewing_seconds -= SECONDS_PER_PERCENT;
