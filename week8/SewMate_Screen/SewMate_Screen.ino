@@ -9,9 +9,13 @@
   It runs the same machine rules as the React interface (machine.c is a port
   of week7/Project/src/machine.js).
 
-  HARDWARE (see week8/SewMate_Hardware_Wiring.png)
+  HARDWARE (see week8/SewMate_Hardware_Wiring_v2.png)
+    POWER button   one leg -> IO39, diagonal leg -> GND (SD card pin: leave the SD slot empty)
+                   short press = machine on, hold 1 s = machine off.
+                   While the machine is off, nothing else reacts: START, dial,
+                   slider and touch are ignored (dial and slider are read at power-on).
     START button   one leg -> IO3, diagonal leg -> GND
-                   short press = start / pause, hold 1 s = power on / off
+                   hold = sewing (vibration motor on), release = pause
     Pattern dial   SRRM 9-position rotary switch, one leg per position:
                    C (leg L8) -> GND
                    position 9 (leg L7) -> IO5   = button
@@ -20,13 +24,14 @@
                    the other positions are not wired: the pattern stays as it was
     Speed slider   slide potentiometer: ends -> 3V3 and GND, wiper -> IO1
                    bottom 3 % = slowest speed (never stopped), up to full speed at the top
-    Vibration      motor module (IN / VCC / GND): IN -> IO44, VCC -> 5V, GND -> GND
+    Vibration      motor module (IN / VCC / GND): IN -> IO44, VCC -> 3V3, GND -> GND
+                   (3V3, not 5V: on the 5V header pin the module got no power)
                    buzzes at full power the whole time the machine is sewing
                    (replaces the old screen shake). IO44 = U0RXD, free because Serial runs over USB.
-    The BOOT button on the board still works as a second START button.
+    The BOOT button on the board still works as a second START button (hold to sew).
     PWR button     (on the board) battery only: hold PWR ~1 s to power the board on,
-                   hold it 2 s again to power off. Powering on keeps the machine
-                   itself off: then hold START 1 s as usual.
+                   hold it 2 s again to power the board off. The machine itself
+                   stays off until the POWER button is pressed.
 
   TOUCH
     Pinch on the stitch preview (top of the screen) = stitch size.
@@ -67,6 +72,7 @@ const int DIAL_ZIGZAG_PIN   = 2;   // position 1, leg L6 (centre)
 const int DIAL_STRAIGHT_PIN = 38;  // position 2, leg L1 (SD card CS: leave the SD slot empty)
 const int SPEED_POT_PIN    = 1;    // slide potentiometer wiper (ADC)
 const int PWR_BUTTON_PIN   = 16;   // board PWR button (SYS_OUT): LOW when pressed
+const int POWER_BUTTON_PIN = 39;   // POWER button (machine on / off): LOW when pressed
 const int VIBRATION_PIN    = 44;   // vibration motor module IN (U0RXD: free, Serial uses USB CDC)
                                    // not 19/20 (USB), 42 (backlight), 43 (TX: boot log would buzz the motor)
 
@@ -76,31 +82,60 @@ const float SPEED_ZERO_ZONE = 0.03f; // the bottom 3 % of travel = slowest (neve
 const float SPEED_FULL_ZONE = 0.97f; // the top 3 % = full speed
 
 // ============================================================
-// START button (and BOOT): short press = start / pause, hold 1 s = power
+// POWER button: short press = machine on, hold 1 s = machine off
 // ============================================================
-bool startDown = false;
-bool startLongDone = false;
-unsigned long startPressedAt = 0;
+const unsigned long POWER_OFF_HOLD_MS = 1000;   // hold POWER this long to turn the machine off
+bool powerDown = false;
+bool powerHandled = false;      // this press already turned the machine on or off
+unsigned long powerPressedAt = 0;
 
-void handleStartButton() {
-  bool down = digitalRead(START_BUTTON_PIN) == LOW || digitalRead(BOOT_BUTTON_PIN) == LOW;
+void handlePowerKey() {
+  bool down = digitalRead(POWER_BUTTON_PIN) == LOW;
   unsigned long now = millis();
 
-  if (down && !startDown) {                      // pressed
-    startDown = true;
-    startLongDone = false;
-    startPressedAt = now;
-  }
-  if (down && !startLongDone && now - startPressedAt >= HOLD_TIME_MS) {
-    startLongDone = true;                        // held 1 s: power, once
-    sewing_power();
-  }
-  if (!down && startDown) {                      // released
-    startDown = false;
-    if (!startLongDone && now - startPressedAt > 30) {   // ignore bounces under 30 ms
-      sewing_start_pause();                      // short press: start / pause
+  if (down && !powerDown) {                      // pressed
+    powerDown = true;
+    powerPressedAt = now;
+    powerHandled = false;
+    machine_t m;
+    sewing_get_state(&m);
+    if (!m.is_on) {                              // off: turn on straight away
+      sewing_power();
+      powerHandled = true;                       // holding on does not turn it off again
     }
+  } else if (down && !powerHandled && now - powerPressedAt >= POWER_OFF_HOLD_MS) {
+    machine_t m;
+    sewing_get_state(&m);
+    if (m.is_on) sewing_power();                 // held 1 s while on: off
+    powerHandled = true;
+  } else if (!down) {
+    powerDown = false;
   }
+}
+
+// ============================================================
+// START button (and BOOT): hold = sewing, release = pause
+// ============================================================
+bool startDown = false;          // settled state
+bool startRaw = false;           // last raw reading
+unsigned long startChangedAt = 0;
+
+void handleStartButton() {
+  bool raw = digitalRead(START_BUTTON_PIN) == LOW || digitalRead(BOOT_BUTTON_PIN) == LOW;
+  unsigned long now = millis();
+  if (raw != startRaw) {                         // ignore contact bounce: wait 20 ms
+    startRaw = raw;
+    startChangedAt = now;
+    return;
+  }
+  if (raw == startDown || now - startChangedAt < 20) return;
+  startDown = raw;
+
+  machine_t m;
+  sewing_get_state(&m);
+  if (!m.is_on) return;                          // machine off: START does nothing
+  if (startDown && m.mode != RUN_RUNNING) sewing_start_pause();    // pressed: sew
+  if (!startDown && m.mode == RUN_RUNNING) sewing_start_pause();   // released: pause
 }
 
 // ============================================================
@@ -111,7 +146,7 @@ bool pwrArmed = false;          // only after PWR was released once (it is still
 unsigned long pwrPressedAt = 0;
 bool pwrDown = false;
 
-void handlePowerButton() {
+void handleBoardPwr() {
   bool down = digitalRead(PWR_BUTTON_PIN) == LOW;
   unsigned long now = millis();
   if (!down) {
@@ -173,6 +208,10 @@ void handleDial() {
   dialStable = raw;
   if (raw <= 0) return;    // not on 9 / 1 / 2: keep the current pattern
   dialPattern = p;
+
+  machine_t now_m;
+  sewing_get_state(&now_m);
+  if (!now_m.is_on) return;   // off: nothing reacts; the dial is read when the machine turns on
   sewing_set_pattern(p);   // refused while sewing: applied after the pause
 
   machine_t m;
@@ -200,6 +239,7 @@ void network_on_remote_pattern() {
 // ============================================================
 float speedSmooth = -1;     // smoothed reading 0..1
 int speedSent = -1;         // last speed sent, in whole percent
+bool machineOn = false;     // the machine's power, updated 50 times a second in loop()
 
 void handleSpeed() {
   float reading = analogRead(SPEED_POT_PIN) / 4095.0f;   // 12-bit ADC, 0..3.3 V
@@ -216,6 +256,7 @@ void handleSpeed() {
   else speed = (speedSmooth - SPEED_ZERO_ZONE) / (SPEED_FULL_ZONE - SPEED_ZERO_ZONE);
 
   int percent = (int)(speed * 100.0f + 0.5f);
+  if (!machineOn) return;      // off: nothing reacts; the slider is read when the machine turns on
   // send only real changes: 2 % or more, or reaching exactly 0 / 100
   bool edge = (percent == 0 || percent == 100) && percent != speedSent;
   if (speedSent < 0 || abs(percent - speedSent) >= 2 || edge) {
@@ -225,47 +266,37 @@ void handleSpeed() {
 }
 
 // ============================================================
+// The machine just turned on: take the dial and slider where they are now
+// ============================================================
+void syncControlsAtPowerOn() {
+  if (dialStable > 0) sewing_set_pattern(dialPattern);   // only if it sits on 9 / 1 / 2
+  dialPending = false;
+  speedSent = -1;                                       // send the slider position again
+  handleSpeed();
+}
+
+// ============================================================
 // Vibration motor: buzzes while sewing (replaces the screen shake)
 // ============================================================
-// Own LEDC timer + channel, same clock as the backlight PWM
-// (backlight = LEDC_TIMER_3 / LEDC_CHANNEL_1 in lcd_bl_pwm_bsp.c)
-const ledc_timer_t   VIB_TIMER   = LEDC_TIMER_2;
-const ledc_channel_t VIB_CHANNEL = LEDC_CHANNEL_2;
-const int VIB_DUTY = 255;                // strength while sewing (0..255): 255 = full power
+// Plain on / off on a digital pin (no PWM): the motor only ever runs at full power,
+// and this cannot clash with the backlight's LEDC timer.
+bool vibOn = false;
 
-int vibDuty = -1;                        // duty last written
-
-void setVibration(int duty) {
-  if (duty == vibDuty) return;
-  vibDuty = duty;
-  ledc_set_duty(LEDC_LOW_SPEED_MODE, VIB_CHANNEL, duty);
-  ledc_update_duty(LEDC_LOW_SPEED_MODE, VIB_CHANNEL);
+void setVibration(bool on) {
+  if (on == vibOn) return;
+  vibOn = on;
+  digitalWrite(VIBRATION_PIN, on ? HIGH : LOW);
 }
 
 void vibrationInit() {
-  ledc_timer_config_t timer = {};
-  timer.speed_mode      = LEDC_LOW_SPEED_MODE;
-  timer.duty_resolution = LEDC_TIMER_8_BIT;    // 0..255
-  timer.timer_num       = VIB_TIMER;
-  timer.freq_hz         = 20000;               // 20 kHz: no whine from the motor
-  timer.clk_cfg         = LEDC_USE_RC_FAST_CLK; // must match the backlight timer
-  ESP_ERROR_CHECK_WITHOUT_ABORT(ledc_timer_config(&timer));
-
-  ledc_channel_config_t ch = {};
-  ch.gpio_num   = VIBRATION_PIN;
-  ch.speed_mode = LEDC_LOW_SPEED_MODE;
-  ch.channel    = VIB_CHANNEL;
-  ch.intr_type  = LEDC_INTR_DISABLE;
-  ch.timer_sel  = VIB_TIMER;
-  ch.duty       = 0;                           // off at boot
-  ch.hpoint     = 0;
-  ESP_ERROR_CHECK_WITHOUT_ABORT(ledc_channel_config(&ch));
-  vibDuty = 0;
+  pinMode(VIBRATION_PIN, OUTPUT);
+  digitalWrite(VIBRATION_PIN, LOW);            // off at boot
+  vibOn = false;
 }
 
 void handleVibration(const machine_t &m) {
-  // on, running and speed > 0 (when the screen used to shake): full power, otherwise off
-  setVibration(machine_is_sewing(&m) ? VIB_DUTY : 0);
+  // on and sewing (START held): buzz, otherwise off
+  setVibration(machine_is_sewing(&m));
 }
 
 // ============================================================
@@ -315,10 +346,11 @@ const char *warningName(warning_t w) {
 void printState() {
   machine_t m;
   sewing_get_state(&m);
-  Serial.printf("power:%s  mode:%s  pattern:%s  speed:%d%%  size:%.2f  battery:%d%%  warning:%s  (dial:%s, screen link:%s)\n",
+  Serial.printf("power:%s  mode:%s  pattern:%s  speed:%d%%  size:%.2f  battery:%d%%  warning:%s  (dial:%s, screen link:%s, motor IO%d:%s)\n",
                 m.is_on ? "on" : "off", modeName(m.mode), machine_pattern_name(m.pattern),
                 (int)(m.speed * 100 + 0.5f), m.stitch_size, m.battery, warningName(m.warning),
-                machine_pattern_name(dialPattern), network_connected() ? "yes" : "no");
+                machine_pattern_name(dialPattern), network_connected() ? "yes" : "no",
+                VIBRATION_PIN, digitalRead(VIBRATION_PIN) ? "on" : "off");
 }
 
 machine_t lastPrinted;
@@ -354,31 +386,39 @@ void setup() {
   lvgl_port_init();                                   // display, touch, and the SewMate screen
   lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);              // backlight full
 
-  // start with the dial and slider where they are (allowed while the machine is off)
+  pinMode(POWER_BUTTON_PIN, INPUT_PULLUP);
+
+  // remember where the dial and slider are; the machine takes them when it turns on
   dialPattern = readDialPattern(&dialStable);
   dialRaw = dialStable;
-  if (dialStable > 0) sewing_set_pattern(dialPattern);   // only if it sits on 9 / 1 / 2
   handleSpeed();
 
   network_start();                                    // WiFi + WebSocket, in the background
 
-  Serial.println("SewMate screen ready. Hold START 1 s to turn on.");
+  Serial.println("SewMate screen ready. Press POWER to turn on.");
   Serial.println("Commands: p  s  1 2 3  v0..v100  z0.6..z1.8  ?");
 }
 
 unsigned long lastSlowCheck = 0;
 
 void loop() {
-  handleStartButton();
-  handlePowerButton();
+  handlePowerKey();          // POWER: machine on / off
+  handleStartButton();       // START: hold to sew (ignored while off)
+  handleBoardPwr();          // board PWR key: battery power off
   handleDial();
   handleSerial();
 
   if (millis() - lastSlowCheck > 20) {     // 50 times a second
     lastSlowCheck = millis();
-    handleSpeed();
     machine_t m;
     sewing_get_state(&m);
+    if (m.is_on && !machineOn) {           // just turned on (POWER, or the React screen)
+      machineOn = true;
+      syncControlsAtPowerOn();
+      sewing_get_state(&m);
+    }
+    machineOn = m.is_on;
+    handleSpeed();
     applyPendingDial(m);
     handleVibration(m);
     printChanges(m);

@@ -11,10 +11,11 @@
 // Same behaviour as the React interface (week7/Project):
 //   - status badge: stitch name, or a blinking two-line warning
 //   - battery readout: two digits, battery icon, % sign
-//   - stitch preview: drawn stitches, sewn one by one while sewing or
-//     previewing a speed; pinch (or drag) on it to change the stitch size
-//   - pinch hint: a two-finger icon next to the stitches, shown each time the
-//     machine turns on, gone after the first touch
+//   - stitch preview: drawn stitches, sewn one by one at the live speed whenever
+//     START is not held; still while sewing (START held). Pinch (or drag) on it
+//     to change the stitch size
+//   - pinch hint: two finger dots that spread apart next to the stitches, shown
+//     each time the machine turns on, gone after the first touch
 //   - everything fades in when the machine turns on
 //   - sewing no longer shakes the screen: the vibration motor buzzes instead
 //     (see handleVibration() in SewMate_Screen.ino)
@@ -27,10 +28,9 @@
 #include "lvgl_port.h"
 #include "sewing_ui.h"
 
-LV_FONT_DECLARE(font_stitch_light_45);   // status badge: Stitch Text light
-LV_FONT_DECLARE(font_stitch_light_22);   // two-line warnings
-LV_FONT_DECLARE(font_stitch_thin_84);    // battery digits: Stitch Text thin
-LV_IMAGE_DECLARE(pinch_hint_icon);       // pinch hint (pinch_hint_icon.c)
+LV_FONT_DECLARE(font_stitch_bold_49);    // status badge: Stitch Text, bold (font_stitch_bold_49.c)
+LV_FONT_DECLARE(font_stitch_bold_24);    // two-line warnings, bold
+LV_FONT_DECLARE(font_stitch_regular_91); // battery digits: Stitch Text regular
 
 // touch points written by the touch driver in lvgl_port.c (portrait pixels)
 extern volatile uint8_t g_touch_count;
@@ -48,28 +48,38 @@ extern volatile int16_t g_touch_y[2];
 #define ROW_SCALE     1.45f     // design pixels -> screen pixels
 #define ROW_MAX_DASH  164.0f    // dashes fit in this length
 #define ROW_MAX_ZIG   168.0f    // zigzags fit in this length
-#define PREVIEW_W     210       // touch area for pinch / drag (x < 210)
+#define PREVIEW_W     170       // touch area for pinch / drag (x < 170, stops before the badge)
 
-// pinch hint icon (55 x 57), next to the stitches, centred on the middle line
-#define HINT_X        82
-#define HINT_Y        (MID_Y - 28)
+// pinch hint: two finger dots that spread apart on a diagonal (= spread two fingers),
+// drawn only in the empty band between the stitches (x < ~80) and the badge (x >= 174)
+#define HINT_AREA_X   80        // the hint layer covers x 80..171
+#define HINT_AREA_W   92
+#define HINT_CX       126       // centre of the two dots
+#define HINT_DOT_R    9         // filled dot radius
+#define HINT_RING_R   14        // ring radius (grows 3 px as they spread)
+#define HINT_PERIOD   2.4f      // one loop: fade in, spread, hold, fade out
 
-// status badge
-#define BADGE_W       240
-#define BADGE_H       44
-#define BADGE_CX      336
+// Badge and battery readout are 8 % larger than before, grown upwards on the device
+// (towards the stitches) from a fixed bottom line: the end of the battery icon / % at x = 581.
 
-// battery readout: design coordinates (BatteryReadout.jsx) scaled by BAT_S
-// (smaller than before: the digits are as tall as the inside of the status badge,
-// centred on its middle line; digits, % and battery icon end at x = 581)
-#define BAT_S         1.0f
-#define BAT_LEFT      484.0f    // where the digits start
-#define BAT_OX        (BAT_LEFT - 40.92f * BAT_S)
-#define BAT_OY        (MID_Y - 317.8f * BAT_S)
-#define DIGIT_SPACE   (-6)      // letter spacing of the two digits (tighter, as in the design)
-#define BX(x)         (bat_dx + (int32_t)lroundf(BAT_OX + (x) * BAT_S))
-#define BY(y)         (bat_dy + (int32_t)lroundf(BAT_OY + (y) * BAT_S))
-static int32_t bat_dx = 0, bat_dy = 0;   // where the battery layer is on screen (it shakes too)
+// status badge (240 x 44 -> 259 x 48)
+#define BADGE_W       259
+#define BADGE_H       48
+#define BADGE_CX      303       // left edge 174, right edge 433
+
+// battery readout
+#define BAT_END       581.0f    // bottom reference line: end of the battery icon and %
+#define ICON_S        1.296f    // icon / % size: 1.08 x 1.2 (a little larger, drawn 2 px thick)
+#define ICON_LINE     2         // line width of the icon outline and the % sign
+#define DIGIT_TOP     65.0f     // top of the digits (= top of the battery icon)
+#define DIGIT_BASE    107.0f    // baseline of the digits (= bottom of the %)
+#define DIGIT_X       459       // where the digit text starts (ink ends 8 px before the icon)
+#define DIGIT_SPACE   2         // letter spacing: the two digits never touch
+// icon / % shapes are given in BatteryReadout.jsx design units (x 122.6..138.8)
+#define IX(x)         (bat_dx + (int32_t)lroundf(BAT_END - (138.82f - (x)) * ICON_S))
+#define IY(y)         (bat_dy + (int32_t)lroundf(DIGIT_TOP + ((y) - 300.56f) * ICON_S))    // icon: from the top
+#define PY(y)         (bat_dy + (int32_t)lroundf(DIGIT_BASE - (335.88f - (y)) * ICON_S))   // %: from the bottom
+static int32_t bat_dx = 0, bat_dy = 0;   // where the battery layer is on screen
 
 #define INK           lv_color_white()   // the screen is black, marks are white
 
@@ -82,8 +92,9 @@ static lv_obj_t *badge_obj;
 static lv_obj_t *badge_label;
 static lv_obj_t *digits_label;
 static lv_obj_t *battery_obj;
-static lv_obj_t *hint_img;       // pinch hint icon
+static lv_obj_t *hint_obj;       // pinch hint layer
 static bool      hint_shown = true;
+static float     hint_time = 0;   // animation clock, 0..HINT_PERIOD
 static bool      was_on = false;
 
 static float    display_opa   = 0;   // 0..255, fades with power
@@ -185,9 +196,9 @@ static int stitch_shapes(shape_t *s, pattern_t pattern, float size) {
 }
 
 static int visible_stitches(int total) {
-  bool animating = machine_is_sewing(&m) || machine_is_previewing(&m);
-  // sewing / previewing: stitches appear one by one, then the row starts again.
-  // paused / stopped: the whole pattern is shown
+  bool animating = machine_is_previewing(&m);
+  // START not held: stitches appear one by one at the live speed, then the row starts again.
+  // START held (sewing) or machine off: the whole pattern is shown, still
   return animating ? ((int)floorf(m.stitches_sewn) % total) + 1 : total;
 }
 
@@ -239,7 +250,7 @@ static void draw_outline_rect(lv_layer_t *layer, int32_t x1, int32_t y1, int32_t
   lv_draw_rect_dsc_init(&d);
   d.bg_opa = LV_OPA_TRANSP;
   d.border_color = INK;
-  d.border_width = 1;
+  d.border_width = ICON_LINE;
   d.border_opa = LV_OPA_COVER;
   d.radius = radius;
   lv_area_t a = { x1, y1, x2, y2 };
@@ -260,10 +271,10 @@ static void draw_ring(lv_layer_t *layer, float cx, float cy, float r) {
   lv_draw_arc_dsc_t d;
   lv_draw_arc_dsc_init(&d);
   d.color = INK;
-  d.width = 1;
-  d.center.x = BX(cx);
-  d.center.y = BY(cy);
-  d.radius = (uint16_t)lroundf(r * BAT_S);
+  d.width = ICON_LINE;
+  d.center.x = IX(cx);
+  d.center.y = PY(cy);
+  d.radius = (uint16_t)lroundf(r * ICON_S + 0.5f);   // the ring is drawn inwards from the radius
   d.start_angle = 0;
   d.end_angle = 360;
   lv_draw_arc(layer, &d);
@@ -278,11 +289,15 @@ static void battery_draw_cb(lv_event_t *e) {
 
   // icon: outline + cap + charge level, in proportion to the battery
   // (99% = full bar, 50% = half, 0% = empty battery)
-  draw_outline_rect(layer, BX(125.35f), BY(300.56f), BX(136.35f), BY(308.96f), 2);
-  draw_fill_rect(layer, BX(137.1f), BY(302.8f), BX(138.8f), BY(306.7f), 1);
+  int32_t x1 = IX(125.35f), y1 = IY(300.56f), x2 = IX(136.35f), y2 = IY(308.96f);
+  draw_outline_rect(layer, x1, y1, x2, y2, 3);
+  draw_fill_rect(layer, IX(137.1f), IY(302.8f), IX(138.82f), IY(306.7f), 1);
   if (m.battery > 0) {
-    float level = 7.9f * (m.battery >= 99 ? 1.0f : m.battery / 99.0f);
-    draw_fill_rect(layer, BX(126.9f), BY(302.1f), BX(126.9f + level), BY(307.4f), 1);
+    // charge bar inside the outline, with a 1 px gap
+    int32_t in1 = x1 + ICON_LINE + 1, in2 = x2 - ICON_LINE - 1;
+    float level = (m.battery >= 99 ? 1.0f : m.battery / 99.0f);
+    int32_t end = in1 + (int32_t)lroundf((in2 - in1) * level);
+    if (end > in1) draw_fill_rect(layer, in1, y1 + ICON_LINE + 1, end, y2 - ICON_LINE - 1, 1);
   }
 
   // % sign: two rings and a slash
@@ -291,16 +306,67 @@ static void battery_draw_cb(lv_event_t *e) {
   lv_draw_line_dsc_t d;
   lv_draw_line_dsc_init(&d);
   d.color = INK;
-  d.width = 1;
+  d.width = ICON_LINE;
   d.round_start = 1;
   d.round_end = 1;
-  d.p1.x = BX(123.7f); d.p1.y = BY(334.7f);
-  d.p2.x = BX(137.1f); d.p2.y = BY(323.0f);
+  d.p1.x = IX(123.7f); d.p1.y = PY(334.7f);
+  d.p2.x = IX(137.1f); d.p2.y = PY(323.0f);
   lv_draw_line(layer, &d);
 
   shown_battery = m.battery;
   bat_dx = 0;
   bat_dy = 0;
+}
+
+// ---------- pinch hint: two finger dots spreading apart ----------
+static float ease_in_out(float t) {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  return 0.5f - 0.5f * cosf(3.14159265f * t);
+}
+
+static void hint_draw_cb(lv_event_t *e) {
+  lv_layer_t *layer = lv_event_get_layer(e);
+  lv_area_t a;
+  lv_obj_get_coords((lv_obj_t *)lv_event_get_target(e), &a);
+
+  // timeline (s): 0-0.35 fade in close together, 0.35-1.45 spread apart,
+  // 1.45-1.85 hold, 1.85-2.4 fade out; then again
+  float p = hint_time, spread, alpha;
+  if (p < 0.35f)      { spread = 0; alpha = p / 0.35f; }
+  else if (p < 1.45f) { spread = ease_in_out((p - 0.35f) / 1.1f); alpha = 1; }
+  else if (p < 1.85f) { spread = 1; alpha = 1; }
+  else                { spread = 1; alpha = 1 - ease_in_out((p - 1.85f) / 0.55f); }
+  if (alpha <= 0.01f) return;
+
+  // the two dots move apart on a diagonal; centres start 33 px apart so the rings never touch
+  float dx = 7.5f + 14.5f * spread;
+  float dy = 15.0f + 29.0f * spread;
+  int32_t ring_r = HINT_RING_R + (int32_t)lroundf(3 * spread);
+  for (int sgn = -1; sgn <= 1; sgn += 2) {
+    int32_t cx = a.x1 + (HINT_CX - HINT_AREA_X) + (int32_t)lroundf(sgn * dx);
+    int32_t cy = a.y1 + MID_Y + (int32_t)lroundf(sgn * dy);
+
+    lv_draw_rect_dsc_t dot;                 // finger contact: filled dot
+    lv_draw_rect_dsc_init(&dot);
+    dot.bg_color = INK;
+    dot.bg_opa = (lv_opa_t)(255 * alpha);
+    dot.radius = LV_RADIUS_CIRCLE;
+    lv_area_t da = { cx - HINT_DOT_R, cy - HINT_DOT_R, cx + HINT_DOT_R, cy + HINT_DOT_R };
+    lv_draw_rect(layer, &dot, &da);
+
+    lv_draw_arc_dsc_t ring;                 // soft ring around it
+    lv_draw_arc_dsc_init(&ring);
+    ring.color = INK;
+    ring.opa = (lv_opa_t)(128 * alpha);
+    ring.width = 2;
+    ring.center.x = cx;
+    ring.center.y = cy;
+    ring.radius = (uint16_t)ring_r;
+    ring.start_angle = 0;
+    ring.end_angle = 360;
+    lv_draw_arc(layer, &ring);
+  }
 }
 
 // ---------- status badge ----------
@@ -310,14 +376,14 @@ static void update_badge(void) {
   shown_status = status;
 
   if (m.warning == WARNING_NONE) {
-    lv_obj_set_style_text_font(badge_label, &font_stitch_light_45, 0);
+    lv_obj_set_style_text_font(badge_label, &font_stitch_bold_49, 0);
     lv_obj_set_style_text_line_space(badge_label, 0, 0);
     lv_label_set_text(badge_label, machine_status_text(&m));
   } else {
     // two-line warning in smaller letters, lines close together (0.79 line height)
-    const lv_font_t *f = &font_stitch_light_22;
+    const lv_font_t *f = &font_stitch_bold_24;
     lv_obj_set_style_text_font(badge_label, f, 0);
-    lv_obj_set_style_text_line_space(badge_label, (int32_t)lroundf(22 * 0.79f) - f->line_height, 0);
+    lv_obj_set_style_text_line_space(badge_label, (int32_t)lroundf(24 * 0.79f) - f->line_height, 0);
     lv_label_set_text(badge_label, m.warning == WARNING_SELECT_SPEED
                                      ? "PLEASE SELECT\nA STITCH SPEED"
                                      : "BATTERY EMPTY\nRESTART TO RECHARGE");
@@ -355,7 +421,7 @@ static void handle_touch(void) {
   // first touch since the machine turned on: the pinch hint has done its job
   if (hint_shown) {
     hint_shown = false;
-    lv_obj_add_flag(hint_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(hint_obj, LV_OBJ_FLAG_HIDDEN);
   }
 
   // two fingers: spread = bigger stitch, pinch = smaller (like ZoomArea.jsx)
@@ -401,12 +467,19 @@ static void frame_cb(lv_timer_t *t) {
   // machine turned on: show the pinch hint again (until the next touch)
   if (m.is_on && !was_on && !hint_shown) {
     hint_shown = true;
-    lv_obj_remove_flag(hint_img, LV_OBJ_FLAG_HIDDEN);
+    hint_time = 0;                 // start the loop from the beginning
+    lv_obj_remove_flag(hint_obj, LV_OBJ_FLAG_HIDDEN);
   }
   was_on = m.is_on;
 
   handle_touch();
   machine_tick(&m, seconds);
+
+  // pinch hint: advance the loop and redraw the hint layer
+  if (hint_shown && m.is_on) {
+    hint_time = fmodf(hint_time + seconds, HINT_PERIOD);
+    lv_obj_invalidate(hint_obj);
+  }
 
   // power: fade everything in / out in 0.3 s
   float target = m.is_on ? 255.0f : 0.0f;
@@ -483,10 +556,10 @@ void sewing_ui_init(void) {
   lv_obj_add_event_cb(stitch_obj, stitch_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
 
   // pinch hint: next to the stitches until the first touch
-  hint_img = lv_image_create(display_obj);
-  lv_image_set_src(hint_img, &pinch_hint_icon);
-  lv_obj_remove_flag(hint_img, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_pos(hint_img, HINT_X, HINT_Y);
+  hint_obj = plain_obj(display_obj);
+  lv_obj_set_pos(hint_obj, HINT_AREA_X, 0);
+  lv_obj_set_size(hint_obj, HINT_AREA_W, SCREEN_H);
+  lv_obj_add_event_cb(hint_obj, hint_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
 
   // status badge: white pill, black letters
   badge_obj = plain_obj(display_obj);
@@ -502,11 +575,11 @@ void sewing_ui_init(void) {
 
   // battery digits: placed on the design's baseline
   digits_label = lv_label_create(display_obj);
-  lv_obj_set_style_text_font(digits_label, &font_stitch_thin_84, 0);
+  lv_obj_set_style_text_font(digits_label, &font_stitch_regular_91, 0);
   lv_obj_set_style_text_color(digits_label, INK, 0);
   lv_obj_set_style_text_letter_space(digits_label, DIGIT_SPACE, 0);
-  const lv_font_t *df = &font_stitch_thin_84;
-  lv_obj_set_pos(digits_label, BX(37.24f), BY(336.42f) - (df->line_height - df->base_line));
+  const lv_font_t *df = &font_stitch_regular_91;
+  lv_obj_set_pos(digits_label, DIGIT_X, (int32_t)DIGIT_BASE - (df->line_height - df->base_line));
 
   // battery icon and % sign
   battery_obj = plain_obj(display_obj);

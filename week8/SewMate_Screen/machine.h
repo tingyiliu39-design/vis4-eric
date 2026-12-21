@@ -35,7 +35,7 @@ typedef struct {
   run_mode_t mode;            // idle (not started yet) / running / paused
   warning_t  warning;
   float      speed;           // MIN_SPEED = slowest ... 1 = fastest, stepless (never 0)
-  float      stitches_sewn;   // counted up while sewing or previewing a speed
+  float      stitches_sewn;   // counted up while previewing the speed (START not held)
   int        battery;         // percent
   float      sewing_seconds;  // sewing time since the last 1% drop
   uint32_t   pattern_locked;  // goes up each time a pattern change is refused
@@ -59,7 +59,7 @@ void        machine_init(machine_t *m);
 void        machine_apply(machine_t *m, machine_command_t cmd);
 void        machine_tick(machine_t *m, float seconds);
 bool        machine_is_sewing(const machine_t *m);      // really sewing: vibrates, uses battery
-bool        machine_is_previewing(const machine_t *m);  // on, not started, speed > 0
+bool        machine_is_previewing(const machine_t *m);  // on, START not held, speed > 0: live speed preview
 const char *machine_status_text(const machine_t *m);    // STITCHING / HEMMING / BUTTON
 const char *machine_pattern_name(pattern_t p);          // straight / zigzag / button
 

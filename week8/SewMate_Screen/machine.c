@@ -23,8 +23,9 @@ bool machine_is_sewing(const machine_t *m) {
   return m->is_on && m->mode == RUN_RUNNING && m->speed > 0.0f;
 }
 
+// on and START not held (idle or paused): the stitch preview shows the live speed
 bool machine_is_previewing(const machine_t *m) {
-  return m->is_on && m->mode == RUN_IDLE && m->speed > 0.0f;
+  return m->is_on && m->mode != RUN_RUNNING && m->speed > 0.0f;
 }
 
 const char *machine_status_text(const machine_t *m) {
@@ -77,7 +78,8 @@ void machine_apply(machine_t *m, machine_command_t cmd) {
       break;
 
     case CMD_SET_SPEED:
-      // the speed can be set before or after turning the machine on
+      // nothing reacts while the machine is off (it takes the slider when it turns on)
+      if (!m->is_on) break;
       // slider bottom (or 0 from the React screen) = slowest, not stopped
       m->speed = clampf(cmd.value, MIN_SPEED, 1.0f);
       if (m->warning == WARNING_SELECT_SPEED) m->warning = WARNING_NONE;
@@ -87,8 +89,9 @@ void machine_apply(machine_t *m, machine_command_t cmd) {
       break;
 
     case CMD_SET_PATTERN:
+      if (!m->is_on) break;                       // off: nothing reacts (the dial is read at power-on)
       if (cmd.pattern == m->pattern) break;
-      // the pattern can be chosen before or after turning on, but not while sewing
+      // the pattern can be changed while on, but not while sewing
       if (m->mode == RUN_RUNNING) {
         m->pattern_locked++;                      // refused: the badge shakes "no"
         break;
@@ -103,8 +106,12 @@ void machine_tick(machine_t *m, float seconds) {
   bool sewing = machine_is_sewing(m);
   if (!sewing && !machine_is_previewing(m)) return;
 
-  float stitches_per_second = SLOWEST + (FASTEST - SLOWEST) * m->speed;
-  m->stitches_sewn += stitches_per_second * seconds;
+  // the stitch preview runs at the live speed only while START is NOT held;
+  // while sewing it stands still (the vibration motor shows the machine is running)
+  if (!sewing) {
+    float stitches_per_second = SLOWEST + (FASTEST - SLOWEST) * m->speed;
+    m->stitches_sewn += stitches_per_second * seconds;
+  }
 
   if (sewing) {
     // battery: 1% less for every SECONDS_PER_PERCENT (3 s) of sewing
